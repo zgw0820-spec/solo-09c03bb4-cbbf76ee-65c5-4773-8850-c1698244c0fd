@@ -12,6 +12,7 @@ from .volume import (
     DEFAULT_VOLUME_DIR,
     VOLUME_DIR_ENV,
     JobNotFound,
+    PermitConflict,
     QuotaExceeded,
     VolumeError,
     VolumeStore,
@@ -53,7 +54,9 @@ class JobSummary(BaseModel):
     quota_used: int
     quota_remaining: int
     complete: bool
+    permit_status: Optional[str] = None
     permit: Optional[dict] = None
+    move: Optional[dict] = None
 
 
 class PreserveResponse(BaseModel):
@@ -65,6 +68,12 @@ class PreserveResponse(BaseModel):
     quota_used: int
     quota_remaining: int
     complete: bool
+
+
+class PermitActionRequest(BaseModel):
+    """Body shared by the permit-gated move and withdrawal endpoints."""
+
+    permit_id: str = Field(min_length=1, max_length=128)
 
 
 @app.get("/health")
@@ -154,8 +163,29 @@ def permit(job_id: str) -> dict:
         return store().issue_permit(job_id)
     except JobNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermitConflict as exc:
+        raise HTTPException(
+            status_code=409, detail={"error": exc.code, "message": str(exc)}
+        ) from exc
     except VolumeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/jobs/{job_id}/withdraw")
+def withdraw(job_id: str, request: PermitActionRequest) -> dict:
+    """Withdraw the current retirement permit.
+
+    The current permit id is mandatory.  A move already registered as started
+    (or interrupted mid-move) makes this return 409 with the reason.
+    """
+    try:
+        return store().withdraw_permit(job_id, request.permit_id)
+    except JobNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermitConflict as exc:
+        raise HTTPException(
+            status_code=409, detail={"error": exc.code, "message": str(exc)}
+        ) from exc
 
 
 @app.get("/jobs/{job_id}/slots/{index}")
@@ -174,12 +204,21 @@ def fetch_slot(job_id: str, index: int) -> Response:
 
 
 @app.post("/jobs/{job_id}/move-sources")
-def move_sources(job_id: str) -> dict:
+def move_sources(job_id: str, request: PermitActionRequest) -> dict:
+    """Move source images away.  Requires the current active permit id.
+
+    The move is registered as started before any file is renamed, so a
+    withdrawal afterwards conflicts; a withdrawn or superseded permit id is
+    rejected up front.
+    """
     try:
-        moved = store().move_sources(job_id)
+        return store().move_sources(job_id, request.permit_id)
     except JobNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return {"job_id": job_id, "moved": moved}
+    except PermitConflict as exc:
+        raise HTTPException(
+            status_code=409, detail={"error": exc.code, "message": str(exc)}
+        ) from exc
 
 
 def _summary(job_id: str, missing_status: int = 404) -> JobSummary:
@@ -188,6 +227,7 @@ def _summary(job_id: str, missing_status: int = 404) -> JobSummary:
         job = volume.get_job(job_id)
         stored = volume.stored_slots(job_id)
         pending = volume.pending_slots(job_id)
+        permit = volume.get_permit(job_id)
     except JobNotFound as exc:
         raise HTTPException(status_code=missing_status, detail=str(exc)) from exc
     return JobSummary(
@@ -199,5 +239,7 @@ def _summary(job_id: str, missing_status: int = 404) -> JobSummary:
         quota_used=volume.quota_used(job_id),
         quota_remaining=volume.quota_remaining(job_id),
         complete=not pending,
-        permit=volume.get_permit(job_id),
+        permit_status=(permit.get("status") if permit else None),
+        permit=permit,
+        move=volume.get_move_state(job_id),
     )

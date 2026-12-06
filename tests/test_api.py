@@ -80,13 +80,16 @@ def test_full_flow_http(client):
     assert permit.status_code == 200, permit.text
     assert permit.json()["slots"] == list(client.rescue)
 
+    permit_id = permit.json()["permit_id"]
     for idx in client.rescue:
         got = client.get(f"/jobs/job-full/slots/{idx}")
         assert got.status_code == 200
         assert got.content == _record(20 + idx, idx)
 
-    moved = client.post("/jobs/job-full/move-sources")
-    assert moved.status_code == 200
+    moved = client.post(
+        "/jobs/job-full/move-sources", json={"permit_id": permit_id}
+    )
+    assert moved.status_code == 200, moved.text
     assert set(moved.json()["moved"]) == {"snapshot", "retired", "kept"}
     for idx in client.rescue:
         got = client.get(f"/jobs/job-full/slots/{idx}")

@@ -2,6 +2,11 @@ services:
   api:
     build: .
     image: waveform-rescue:local
+    # Single instance: the in-process, per-volume lock only serializes writers
+    # inside one container.  Do not scale this service; a shared volume across
+    # containers would need an external lock (see README "已知边界").
+    deploy:
+      replicas: 1
     # Named volumes mount root-owned; run as root so the service can write
     # them.  Pre-chown the volume if you prefer the image's non-root user.
     user: "0:0"

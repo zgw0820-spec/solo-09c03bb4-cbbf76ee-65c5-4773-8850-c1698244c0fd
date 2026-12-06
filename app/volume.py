@@ -18,6 +18,15 @@ Design notes
   from the volume and byte-comparing it with the frozen original.  The
   permit, the frozen bytes and the manifest live on the volume, so slots can
   be fetched after the source images are gone.
+* A permit is a numbered, withdrawable authorization.  Both moving the source
+  images (``move_sources``) and withdrawing the permit must present the
+  *current* permit id; old ids are rejected once a newer permit supersedes
+  them.  A move is durably registered *before* any source file is touched, so
+  a withdrawal after the move started — including after a mid-move crash and
+  restart — conflicts instead of silently stopping the handlers.  Withdrawing
+  blocks every move that has not registered, while permit-gated slot reads
+  keep working from the archive.  Re-issuing re-runs the full read-back
+  verification and mints a new permit id.
 """
 
 from __future__ import annotations
@@ -56,6 +65,28 @@ class QuotaExceeded(VolumeError):
         super().__init__(
             f"slot needs {needed} bytes but only {remaining} quota bytes remain"
         )
+
+
+class PermitConflict(VolumeError):
+    """A permit/move lifecycle rule rejected the request (HTTP 409).
+
+    ``code`` is a stable machine-readable token so clients can branch without
+    parsing message text.
+    """
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(message)
+
+
+# Permit lifecycle states persisted on the volume.
+PERMIT_ACTIVE = "active"
+PERMIT_WITHDRAWN = "withdrawn"
+
+# Move registration states.
+MOVE_PENDING = "pending"
+MOVE_IN_PROGRESS = "in_progress"
+MOVE_COMPLETED = "completed"
 
 
 def sha256_hex(data: bytes) -> str:
@@ -156,8 +187,15 @@ class VolumeStore:
 
         preserve-volume/
           jobs/<job_id>/job.json      frozen slot set + originals' hashes
-          jobs/<job_id>/manifest.json stored slots, quota accounting, permit
+          jobs/<job_id>/manifest.json stored slots, quota accounting, permit state
+          jobs/<job_id>/permit.json   current permit (active or withdrawn)
           jobs/<job_id>/slots/<idx>.bin
+
+    Permit lifecycle state (all on the volume, so it survives restarts)::
+
+        manifest["permit"]            current permit object or None
+        manifest["permit_history"]    superseded permit objects (old ids)
+        manifest["move"]              move registration: status + permit_id
     """
 
     def __init__(self, root: str | os.PathLike[str]):
@@ -213,7 +251,13 @@ class VolumeStore:
             _atomic_write_json(job_path, job.to_json())
             _atomic_write_json(
                 self._manifest_path(job_id),
-                {"job_id": job_id, "stored": {}, "permit": None},
+                {
+                    "job_id": job_id,
+                    "stored": {},
+                    "permit": None,
+                    "permit_history": [],
+                    "move": None,
+                },
             )
             return job
 
@@ -434,14 +478,76 @@ class VolumeStore:
                 )
             return results
 
+    def _next_permit_generation(self, manifest: dict) -> int:
+        """Generation ordinal for the next permit (1 for the first one)."""
+        generations = []
+        current = manifest.get("permit")
+        if current is not None:
+            generations.append(int(current.get("generation", 1)))
+        for past in manifest.get("permit_history", []):
+            generations.append(int(past.get("generation", 1)))
+        return (max(generations) + 1) if generations else 1
+
+    def _authorize_current_permit(
+        self, manifest: dict, permit_id: str, action: str
+    ) -> dict:
+        """Validate that ``permit_id`` names the current, active permit.
+
+        Returns the current permit object on success.  Raises
+        :class:`PermitConflict` for every lifecycle violation: no permit yet,
+        a withdrawn permit, or an old/superseded permit id.
+        """
+        current = manifest.get("permit")
+        if current is None:
+            raise PermitConflict(
+                "no_active_permit",
+                f"cannot {action}: no retirement permit has been issued",
+            )
+        if permit_id != current.get("permit_id"):
+            history = {p.get("permit_id") for p in manifest.get("permit_history", [])}
+            if permit_id in history:
+                raise PermitConflict(
+                    "stale_permit",
+                    f"permit {permit_id} is superseded and cannot {action}",
+                )
+            raise PermitConflict(
+                "permit_mismatch",
+                f"permit id {permit_id!r} is not the current permit; "
+                f"cannot {action}",
+            )
+        if current.get("status", PERMIT_ACTIVE) != PERMIT_ACTIVE:
+            raise PermitConflict(
+                "permit_withdrawn",
+                f"permit {permit_id} has been withdrawn; cannot {action}",
+            )
+        return current
+
     def issue_permit(self, job_id: str) -> dict:
         """Issue a retirement permit only after full read-back verification.
 
         A job whose frozen slot set is empty has nothing to preserve; its
         permit is vacuously valid and records an empty slot list.
+
+        Re-issuing is only allowed when there is no *active* permit (the
+        previous one must be withdrawn first).  The full read-back
+        verification is re-run every time, and each successful issue mints a
+        fresh, monotonically numbered permit id.  The superseded permit is
+        moved into ``permit_history`` so its id can never authorize a move or
+        a withdrawal again.
         """
         with self._lock:
             job = self.get_job(job_id)
+            manifest = self._manifest(job_id)
+            current = manifest.get("permit")
+            if current is not None and current.get(
+                "status", PERMIT_ACTIVE
+            ) == PERMIT_ACTIVE:
+                raise PermitConflict(
+                    "permit_already_active",
+                    "an active permit already exists; withdraw it before "
+                    "re-issuing a new one",
+                )
+
             checks = self.verify_all(job_id)
             if not all(c["verified"] for c in checks):
                 failed = [c for c in checks if not c["verified"]]
@@ -449,17 +555,66 @@ class VolumeStore:
                     "refusing permit: slots not verified: "
                     + ", ".join(str(c["index"]) for c in failed)
                 )
+
+            generation = self._next_permit_generation(manifest)
+            digest_base = (
+                job_id
+                + "|"
+                + str(generation)
+                + "|"
+                + "|".join(sorted(c["sha256"] for c in checks))
+                + "|"
+                + _utc_now()
+            )
             permit = {
                 "job_id": job_id,
-                "permit_id": hashlib.sha256(
-                    (job_id + "|" + "|".join(sorted(c["sha256"] for c in checks))).encode()
-                ).hexdigest(),
+                "permit_id": hashlib.sha256(digest_base.encode()).hexdigest(),
+                "generation": generation,
+                "status": PERMIT_ACTIVE,
                 "slots": [c["index"] for c in checks],
                 "slot_sha256": {str(c["index"]): c["sha256"] for c in checks},
                 "verified_at_utc": _utc_now(),
             }
-            manifest = self._manifest(job_id)
+
+            history = list(manifest.get("permit_history", []))
+            if current is not None:
+                history.append(current)
             manifest["permit"] = permit
+            manifest["permit_history"] = history
+            _atomic_write_json(self._manifest_path(job_id), manifest)
+            _atomic_write_json(self._permit_path(job_id), permit)
+            return permit
+
+    def withdraw_permit(self, job_id: str, permit_id: str) -> dict:
+        """Withdraw the current permit, stopping moves that have not started.
+
+        The caller must present the current permit id.  Withdrawal is refused
+        with a conflict once the source move has registered as started
+        (``in_progress``, including a move interrupted halfway and observed
+        again after a restart) or already completed: the handlers are already
+        on the floor and the paperwork cannot be pulled back.  On success the
+        permit is marked withdrawn on both the manifest and ``permit.json``.
+        """
+        with self._lock:
+            manifest = self._manifest(job_id)
+            self._authorize_current_permit(manifest, permit_id, "withdraw")
+
+            move = manifest.get("move")
+            if move is not None and move.get("status") != MOVE_PENDING:
+                raise PermitConflict(
+                    "move_already_started",
+                    "permit cannot be withdrawn: source move for this permit "
+                    f"is {move.get('status')} (registered permit "
+                    f"{move.get('permit_id')}); the move is already underway",
+                )
+
+            permit = dict(manifest["permit"])
+            permit["status"] = PERMIT_WITHDRAWN
+            permit["withdrawn_at_utc"] = _utc_now()
+            manifest["permit"] = permit
+            # Any not-yet-started registration is voided by the withdrawal.
+            if move is not None and move.get("status") == MOVE_PENDING:
+                manifest["move"] = None
             _atomic_write_json(self._manifest_path(job_id), manifest)
             _atomic_write_json(self._permit_path(job_id), permit)
             return permit
@@ -469,6 +624,10 @@ class VolumeStore:
         if not path.exists():
             return None
         return json.loads(path.read_text())
+
+    def get_move_state(self, job_id: str) -> Optional[dict]:
+        """Durable move registration (status + permit id), if any."""
+        return self._manifest(job_id).get("move")
 
     def read_stored_slot(self, job_id: str, index: int) -> bytes:
         """Fetch a slot from the volume alone, gated on the permit."""
@@ -483,16 +642,82 @@ class VolumeStore:
         return data
 
     # -- source removal --------------------------------------------------
-    def move_sources(self, job_id: str) -> List[str]:
-        """Move source images out of their paths, keeping the volume intact."""
-        job = self.get_job(job_id)
-        moved: List[str] = []
-        for label, path in (("snapshot", job.snapshot), ("retired", job.retired), ("kept", job.kept)):
-            if os.path.exists(path):
-                target = f"{path}.moved-{job_id}"
-                os.replace(path, target)
-                moved.append(label)
-        return moved
+    def move_sources(self, job_id: str, permit_id: str) -> dict:
+        """Move source images out of their paths, keeping the volume intact.
+
+        Requires the current, active permit id.  The move is durably
+        registered as ``in_progress`` *before* the first source file is
+        renamed, so a withdrawal racing the move — or a crash halfway through
+        — leaves an on-disk record that the move started: withdrawal then
+        conflicts, and a restarted caller can resume with the same permit id
+        (files already renamed are simply skipped).
+        """
+        with self._lock:
+            job = self.get_job(job_id)
+            manifest = self._manifest(job_id)
+            self._authorize_current_permit(manifest, permit_id, "move sources")
+
+            move = manifest.get("move")
+            if move is None or move.get("status") == MOVE_PENDING:
+                # Register the start atomically before touching any source.
+                manifest["move"] = {
+                    "status": MOVE_IN_PROGRESS,
+                    "permit_id": permit_id,
+                    "started_at_utc": _utc_now(),
+                    "moved": [],
+                }
+                _atomic_write_json(self._manifest_path(job_id), manifest)
+                move = manifest["move"]
+            elif move.get("permit_id") != permit_id:
+                raise PermitConflict(
+                    "permit_mismatch",
+                    "the registered move belongs to permit "
+                    f"{move.get('permit_id')}; cannot resume it with permit "
+                    f"{permit_id}",
+                )
+            elif move.get("status") == MOVE_COMPLETED:
+                return {
+                    "job_id": job_id,
+                    "permit_id": permit_id,
+                    "status": MOVE_COMPLETED,
+                    "moved": list(move.get("moved", [])),
+                }
+
+            moved: List[str] = list(move.get("moved", []))
+            for label, path in (
+                ("snapshot", job.snapshot),
+                ("retired", job.retired),
+                ("kept", job.kept),
+            ):
+                if os.path.exists(path):
+                    target = f"{path}.moved-{job_id}"
+                    os.replace(path, target)
+                # Record each label once even if the file was already renamed
+                # by an earlier, interrupted attempt.
+                if label not in moved:
+                    moved.append(label)
+                manifest["move"] = {
+                    "status": MOVE_IN_PROGRESS,
+                    "permit_id": permit_id,
+                    "started_at_utc": move.get("started_at_utc", _utc_now()),
+                    "moved": moved,
+                }
+                _atomic_write_json(self._manifest_path(job_id), manifest)
+
+            manifest["move"] = {
+                "status": MOVE_COMPLETED,
+                "permit_id": permit_id,
+                "started_at_utc": move.get("started_at_utc", _utc_now()),
+                "completed_at_utc": _utc_now(),
+                "moved": moved,
+            }
+            _atomic_write_json(self._manifest_path(job_id), manifest)
+            return {
+                "job_id": job_id,
+                "permit_id": permit_id,
+                "status": MOVE_COMPLETED,
+                "moved": moved,
+            }
 
 
 def _utc_now() -> str:

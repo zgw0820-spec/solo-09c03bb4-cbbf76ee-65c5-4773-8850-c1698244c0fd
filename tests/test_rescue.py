@@ -144,8 +144,8 @@ def test_source_removal_then_slot_fetch(tmp_path, triple):
     volume.create_job("j1", paths["snapshot"], paths["retired"], paths["kept"], 3 * SLOT_SIZE)
     volume.store_all("j1")
     permit = volume.issue_permit("j1")
-    moved = volume.move_sources("j1")
-    assert set(moved) == {"snapshot", "retired", "kept"}
+    result = volume.move_sources("j1", permit["permit_id"])
+    assert set(result["moved"]) == {"snapshot", "retired", "kept"}
     for name in paths:
         assert not os.path.exists(paths[name])
 
